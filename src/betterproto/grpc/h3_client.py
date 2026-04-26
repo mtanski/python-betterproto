@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import socket
 from collections.abc import AsyncIterator, Collection, Mapping
 from typing import Any, Optional, Protocol, Type, TypeVar, Union, cast
 
@@ -66,14 +65,9 @@ class UDPPacketTransport:
     @classmethod
     async def connect(cls, host: str, port: int) -> "UDPPacketTransport":
         loop = asyncio.get_running_loop()
-        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
-        remote_addr = infos[0][4]
-        if len(remote_addr) == 2:
-            remote_addr = ("::ffff:" + remote_addr[0], remote_addr[1], 0, 0)
-
         transport, protocol = await loop.create_datagram_endpoint(
             _DatagramProtocol,
-            remote_addr=cast(NetworkAddress, remote_addr),
+            remote_addr=(host, port),
         )
         return cls(
             cast(asyncio.DatagramTransport, transport),

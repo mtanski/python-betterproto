@@ -61,6 +61,14 @@ class FakeConnection:
         self.connected = True
 
 
+class FakeDatagramTransport:
+    def sendto(self, data: bytes) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
 @pytest.mark.asyncio
 async def test_h3_stream_decodes_data_and_ok_trailers() -> None:
     stream = H3Stream(
@@ -98,6 +106,24 @@ async def test_h3_stream_decodes_data_and_ok_trailers() -> None:
 
     assert await stream.recv_message() == EchoResponse(value="ok")
     assert await stream.recv_message() is None
+
+
+@pytest.mark.asyncio
+async def test_udp_packet_transport_uses_host_port_remote_addr(monkeypatch) -> None:
+    class FakeLoop:
+        def __init__(self) -> None:
+            self.remote_addr = None
+
+        async def create_datagram_endpoint(self, protocol_factory, *, remote_addr):
+            self.remote_addr = remote_addr
+            return FakeDatagramTransport(), protocol_factory()
+
+    loop = FakeLoop()
+    monkeypatch.setattr(h3_client.asyncio, "get_running_loop", lambda: loop)
+
+    await h3_client.UDPPacketTransport.connect("127.0.0.1", 50056)
+
+    assert loop.remote_addr == ("127.0.0.1", 50056)
 
 
 @pytest.mark.asyncio
