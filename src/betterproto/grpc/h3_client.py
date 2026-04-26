@@ -186,6 +186,7 @@ class H3Channel:
         server_name: Optional[str] = None,
         packet_transport: Optional[PacketTransport] = None,
         configuration: Optional[QuicConfiguration] = None,
+        keepalive_interval: Optional[float] = None,
         max_datagram_size: int = 1200,
         remote_addr: Optional[NetworkAddress] = None,
     ) -> None:
@@ -195,6 +196,7 @@ class H3Channel:
         self.server_name = server_name or host
         self._packet_transport = packet_transport
         self._configuration = configuration
+        self._keepalive_interval = keepalive_interval
         self._max_datagram_size = max_datagram_size
         self._remote_addr = remote_addr or (host, port)
         self._connection: Optional[_H3ClientConnection] = None
@@ -281,6 +283,7 @@ class H3Channel:
             connection = _H3ClientConnection(
                 packet_transport=packet_transport,
                 configuration=configuration,
+                keepalive_interval=self._keepalive_interval,
                 remote_addr=self._remote_addr,
             )
             await connection.connect()
@@ -473,19 +476,23 @@ class _H3ClientConnection:
         *,
         packet_transport: PacketTransport,
         configuration: QuicConfiguration,
+        keepalive_interval: Optional[float],
         remote_addr: NetworkAddress,
     ) -> None:
         self._loop = asyncio.get_running_loop()
         self._packet_transport = packet_transport
         self._quic = QuicConnection(configuration=configuration)
         self._h3 = H3Connection(self._quic)
+        self._keepalive_interval = keepalive_interval
         self._remote_addr = remote_addr
         self._streams: dict[int, H3Stream[Any]] = {}
         self._connected = asyncio.Event()
         self._closed = asyncio.Event()
         self._timer_wakeup = asyncio.Event()
+        self._ping_uid = 0
         self._receive_task: Optional[asyncio.Task[None]] = None
         self._timer_task: Optional[asyncio.Task[None]] = None
+        self._keepalive_task: Optional[asyncio.Task[None]] = None
 
     @property
     def closed(self) -> bool:
@@ -494,6 +501,8 @@ class _H3ClientConnection:
     async def connect(self) -> None:
         self._receive_task = self._loop.create_task(self._receive_loop())
         self._timer_task = self._loop.create_task(self._timer_loop())
+        if self._keepalive_interval is not None and self._keepalive_interval > 0:
+            self._keepalive_task = self._loop.create_task(self._keepalive_loop())
         self._quic.connect(self._remote_addr, now=self._loop.time())
         await self._transmit()
         await self._connected.wait()
@@ -505,7 +514,7 @@ class _H3ClientConnection:
         await self._transmit()
         await self._packet_transport.close()
         self._closed.set()
-        for task in (self._receive_task, self._timer_task):
+        for task in (self._receive_task, self._timer_task, self._keepalive_task):
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -569,6 +578,16 @@ class _H3ClientConnection:
                 self._quic.handle_timer(now=self._loop.time())
                 self._process_events()
                 await self._transmit()
+
+    async def _keepalive_loop(self) -> None:
+        assert self._keepalive_interval is not None
+        while not self._closed.is_set():
+            await asyncio.sleep(self._keepalive_interval)
+            if self._closed.is_set() or not self._connected.is_set():
+                continue
+            self._quic.send_ping(self._ping_uid)
+            self._ping_uid += 1
+            await self._transmit()
 
     def _process_events(self) -> None:
         event = self._quic.next_event()

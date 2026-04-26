@@ -49,9 +49,17 @@ class FakeChannel:
 class FakeConnection:
     instances: list["FakeConnection"] = []
 
-    def __init__(self, *, packet_transport, configuration, remote_addr) -> None:
+    def __init__(
+        self,
+        *,
+        packet_transport,
+        configuration,
+        keepalive_interval,
+        remote_addr,
+    ) -> None:
         self.packet_transport = packet_transport
         self.configuration = configuration
+        self.keepalive_interval = keepalive_interval
         self.remote_addr = remote_addr
         self.closed = False
         self.connected = False
@@ -220,6 +228,7 @@ async def test_h3_channel_opens_default_udp_transport(monkeypatch) -> None:
     connect.assert_awaited_once_with("service.example", 8443)
     assert connection is FakeConnection.instances[0]
     assert connection.packet_transport is packet_transport
+    assert connection.keepalive_interval is None
     assert connection.remote_addr == ("service.example", 8443)
     assert connection.connected
 
@@ -235,6 +244,7 @@ async def test_h3_channel_accepts_custom_packet_transport(monkeypatch) -> None:
     channel = h3_client.H3Channel(
         "service.example",
         packet_transport=packet_transport,
+        keepalive_interval=5.0,
         remote_addr=("proxy.local", 443),
     )
 
@@ -243,5 +253,6 @@ async def test_h3_channel_accepts_custom_packet_transport(monkeypatch) -> None:
     connect.assert_not_awaited()
     assert connection is FakeConnection.instances[0]
     assert connection.packet_transport is packet_transport
+    assert connection.keepalive_interval == 5.0
     assert connection.remote_addr == ("proxy.local", 443)
     assert connection.connected
