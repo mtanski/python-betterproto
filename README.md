@@ -570,6 +570,8 @@ protoc \
   - [x] Unary-unary
   - [x] Server streaming response
   - [x] Client streaming request
+  - [x] Client transport over HTTP/2 (`grpclib`)
+  - [x] Client transport over HTTP/3 (`betterproto[http3]`)
 - [x] Renaming messages and fields to conform to Python name standards
 - [x] Renaming clashes with language keywords
 - [x] Python package
