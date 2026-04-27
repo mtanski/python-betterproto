@@ -140,6 +140,9 @@ Greeting(message="Hey!")
 
 The generated Protobuf `Message` classes are compatible with [grpclib](https://github.com/vmagamedov/grpclib) so you are free to use it if you like. That said, this project also includes support for async gRPC stub generation with better static type checking and code completion support. It is enabled by default.
 
+See [gRPC transports](docs/grpc.md) for HTTP/1.x message serialization, HTTP/2
+gRPC, and HTTP/3 gRPC examples.
+
 Given an example service definition:
 
 ```protobuf
