@@ -1,7 +1,7 @@
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Collection, Mapping
-from typing import Any, Optional, Protocol, Type, TypeVar, Union, cast
+from typing import Any, Callable, Optional, Protocol, Type, TypeVar, Union, cast
 
 import grpclib.const
 import grpclib.exceptions
@@ -315,6 +315,7 @@ class H3Stream(AsyncIterator[T]):
         self._status_message: Optional[str] = None
         self._response_buffer = bytearray()
         self._messages: asyncio.Queue[Optional[T]] = asyncio.Queue()
+        self._on_close: Optional[Callable[["H3Stream[T]"], None]] = None
 
     async def __aenter__(self) -> "H3Stream[T]":
         return self
@@ -359,14 +360,14 @@ class H3Stream(AsyncIterator[T]):
         self._send_ended = True
 
     async def recv_message(self) -> Optional[T]:
-        message = await self._messages.get()
+        message = await self._next_message()
         if message is None:
             self._raise_for_status()
         return message
 
     async def wait_closed(self) -> None:
         while self._status is None:
-            message = await self._messages.get()
+            message = await self._next_message()
             if message is None:
                 break
         self._raise_for_status()
@@ -402,6 +403,30 @@ class H3Stream(AsyncIterator[T]):
             raise RuntimeError("request stream is not open")
         return self._stream_id
 
+    async def _next_message(self) -> Optional[T]:
+        if self.deadline is None:
+            return await self._messages.get()
+        if not self._messages.empty():
+            return self._messages.get_nowait()
+
+        timeout = self.deadline.time_remaining()
+        if timeout <= 0:
+            self._finish_with_deadline_exceeded()
+            self._raise_for_status()
+
+        try:
+            return await asyncio.wait_for(self._messages.get(), timeout=timeout)
+        except asyncio.TimeoutError:
+            self._finish_with_deadline_exceeded()
+            self._raise_for_status()
+            raise
+
+    def _finish_with_deadline_exceeded(self) -> None:
+        self._finish_with_error(
+            grpclib.const.Status.DEADLINE_EXCEEDED,
+            "deadline exceeded",
+        )
+
     def _consume_response_buffer(self) -> None:
         while len(self._response_buffer) >= _GRPC_FRAME_HEADER_SIZE:
             compressed = self._response_buffer[0]
@@ -435,6 +460,8 @@ class H3Stream(AsyncIterator[T]):
         self._status = status
         self._status_message = message
         self._messages.put_nowait(None)
+        if self._on_close is not None:
+            self._on_close(self)
 
     def _raise_for_status(self) -> None:
         status = self._status
@@ -493,6 +520,7 @@ class _H3ClientConnection:
         self._receive_task: Optional[asyncio.Task[None]] = None
         self._timer_task: Optional[asyncio.Task[None]] = None
         self._keepalive_task: Optional[asyncio.Task[None]] = None
+        self._connect_error: Optional[Exception] = None
 
     @property
     def closed(self) -> bool:
@@ -506,19 +534,16 @@ class _H3ClientConnection:
         self._quic.connect(self._remote_addr, now=self._loop.time())
         await self._transmit()
         await self._connected.wait()
+        if self._connect_error is not None:
+            raise self._connect_error
 
     async def close(self) -> None:
-        if self._closed.is_set():
-            return
-        self._quic.close()
-        await self._transmit()
-        await self._packet_transport.close()
+        if not self._closed.is_set():
+            self._quic.close()
+            await self._transmit()
         self._closed.set()
-        for task in (self._receive_task, self._timer_task, self._keepalive_task):
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        await self._close_packet_transport()
+        await self._cancel_and_wait_tasks()
 
     async def open_grpc_stream(
         self,
@@ -531,6 +556,8 @@ class _H3ClientConnection:
         end_stream: bool,
     ) -> int:
         stream_id = self._quic.get_next_available_stream_id()
+        stream._stream_id = stream_id
+        stream._on_close = self._remove_stream
         self._streams[stream_id] = stream
         self._h3.send_headers(
             stream_id,
@@ -550,6 +577,7 @@ class _H3ClientConnection:
         await self._transmit()
 
     async def _receive_loop(self) -> None:
+        failure: Optional[Exception] = None
         try:
             while not self._closed.is_set():
                 data = await self._packet_transport.recv()
@@ -559,8 +587,12 @@ class _H3ClientConnection:
                 self._process_events()
                 await self._transmit()
         except Exception as exc:
-            self._fail_streams(exc)
-            self._closed.set()
+            failure = exc
+            self._mark_connection_failed(exc)
+        finally:
+            if failure is not None or self._closed.is_set():
+                await self._close_packet_transport()
+                self._cancel_background_tasks()
 
     async def _timer_loop(self) -> None:
         while not self._closed.is_set():
@@ -599,8 +631,12 @@ class _H3ClientConnection:
         if isinstance(event, HandshakeCompleted):
             self._connected.set()
         elif isinstance(event, ConnectionTerminated):
+            exc = ConnectionError(event.reason_phrase or "QUIC connection terminated")
+            if not self._connected.is_set():
+                self._connect_error = exc
+                self._connected.set()
             self._closed.set()
-            self._fail_streams(ConnectionError(event.reason_phrase))
+            self._fail_streams(exc)
 
         for h3_event in self._h3.handle_event(event):
             stream = self._streams.get(h3_event.stream_id)
@@ -617,9 +653,40 @@ class _H3ClientConnection:
         self._timer_wakeup.set()
 
     def _fail_streams(self, exc: Exception) -> None:
-        for stream in self._streams.values():
+        for stream in list(self._streams.values()):
             if stream._status is None:
                 stream._finish_with_error(grpclib.const.Status.UNAVAILABLE, str(exc))
+        self._streams.clear()
+
+    def _mark_connection_failed(self, exc: Exception) -> None:
+        if not self._connected.is_set():
+            self._connect_error = exc
+            self._connected.set()
+        self._fail_streams(exc)
+        self._closed.set()
+
+    def _remove_stream(self, stream: H3Stream[Any]) -> None:
+        stream_id = stream._stream_id
+        if stream_id is not None and self._streams.get(stream_id) is stream:
+            del self._streams[stream_id]
+
+    async def _close_packet_transport(self) -> None:
+        with contextlib.suppress(Exception):
+            await self._packet_transport.close()
+
+    def _cancel_background_tasks(self) -> None:
+        current_task = asyncio.current_task()
+        for task in (self._timer_task, self._keepalive_task):
+            if task is not None and task is not current_task:
+                task.cancel()
+
+    async def _cancel_and_wait_tasks(self) -> None:
+        current_task = asyncio.current_task()
+        for task in (self._receive_task, self._timer_task, self._keepalive_task):
+            if task is not None and task is not current_task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     @staticmethod
     def _request_headers(

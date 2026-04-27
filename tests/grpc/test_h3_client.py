@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from unittest.mock import AsyncMock
 
@@ -7,6 +8,8 @@ import grpclib.exceptions
 import grpclib.metadata
 import pytest
 from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.events import ConnectionTerminated
 
 from betterproto.grpc import h3_client
 from betterproto.grpc.h3_client import H3Stream, _H3ClientConnection
@@ -75,6 +78,47 @@ class FakeDatagramTransport:
 
     def close(self) -> None:
         pass
+
+
+class FakePacketTransport:
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+        self.closed = False
+
+    async def send(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    async def recv(self) -> bytes:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FailingPacketTransport(FakePacketTransport):
+    async def recv(self) -> bytes:
+        raise ConnectionError("packet path failed")
+
+
+def _h3_connection(packet_transport) -> _H3ClientConnection:
+    return _H3ClientConnection(
+        packet_transport=packet_transport,
+        configuration=QuicConfiguration(
+            alpn_protocols=["h3"],
+            is_client=True,
+            server_name="service.example",
+        ),
+        keepalive_interval=None,
+        remote_addr=("service.example", 443),
+    )
+
+
+def _prime_quic_path(connection: _H3ClientConnection) -> None:
+    connection._quic.connect(
+        ("service.example", 443),
+        now=asyncio.get_running_loop().time(),
+    )
 
 
 @pytest.mark.asyncio
@@ -172,6 +216,43 @@ async def test_h3_stream_raises_grpc_status_from_trailers() -> None:
 
 
 @pytest.mark.asyncio
+async def test_h3_stream_recv_message_enforces_deadline() -> None:
+    stream = H3Stream(
+        channel=FakeChannel(),
+        route="/test.Echo/Echo",
+        reply_type=EchoResponse,
+        metadata=None,
+        deadline=grpclib.metadata.Deadline.from_timeout(0.01),
+    )
+
+    with pytest.raises(grpclib.exceptions.GRPCError) as error:
+        await stream.recv_message()
+
+    assert error.value.status is grpclib.const.Status.DEADLINE_EXCEEDED
+    assert error.value.message == "deadline exceeded"
+
+
+@pytest.mark.asyncio
+async def test_h3_stream_wait_closed_enforces_deadline_and_closes_stream() -> None:
+    stream = H3Stream(
+        channel=FakeChannel(),
+        route="/test.Echo/Echo",
+        reply_type=EchoResponse,
+        metadata=None,
+        deadline=grpclib.metadata.Deadline.from_timeout(0.01),
+    )
+    closed_streams = []
+    stream._on_close = closed_streams.append
+
+    with pytest.raises(grpclib.exceptions.GRPCError) as error:
+        await stream.wait_closed()
+
+    assert error.value.status is grpclib.const.Status.DEADLINE_EXCEEDED
+    assert error.value.message == "deadline exceeded"
+    assert closed_streams == [stream]
+
+
+@pytest.mark.asyncio
 async def test_h3_stream_sends_standard_grpc_frame() -> None:
     channel = FakeChannel()
     stream = H3Stream(
@@ -256,3 +337,106 @@ async def test_h3_channel_accepts_custom_packet_transport(monkeypatch) -> None:
     assert connection.keepalive_interval == 5.0
     assert connection.remote_addr == ("proxy.local", 443)
     assert connection.connected
+
+
+@pytest.mark.asyncio
+async def test_h3_connection_recv_failure_unblocks_connect() -> None:
+    transport = FailingPacketTransport()
+    connection = _h3_connection(transport)
+
+    with pytest.raises(ConnectionError, match="packet path failed"):
+        await asyncio.wait_for(connection.connect(), timeout=1)
+
+    assert transport.closed
+    assert connection.closed
+
+
+@pytest.mark.asyncio
+async def test_h3_connection_termination_before_handshake_unblocks_connect() -> None:
+    transport = FakePacketTransport()
+    connection = _h3_connection(transport)
+
+    connect_task = asyncio.create_task(connection.connect())
+    await asyncio.sleep(0)
+    connection._handle_quic_event(
+        ConnectionTerminated(error_code=0, frame_type=0, reason_phrase="closed")
+    )
+
+    with pytest.raises(ConnectionError, match="closed"):
+        await asyncio.wait_for(connect_task, timeout=1)
+
+    await connection.close()
+    assert transport.closed
+
+
+@pytest.mark.asyncio
+async def test_h3_connection_removes_stream_after_ok_trailers() -> None:
+    transport = FakePacketTransport()
+    connection = _h3_connection(transport)
+    _prime_quic_path(connection)
+    stream = H3Stream(
+        channel=FakeChannel(),
+        route="/test.Echo/Echo",
+        reply_type=EchoResponse,
+        metadata=None,
+        deadline=None,
+    )
+
+    stream_id = await connection.open_grpc_stream(
+        stream=stream,
+        route="/test.Echo/Echo",
+        authority="service.example",
+        metadata=None,
+        deadline=None,
+        end_stream=True,
+    )
+    assert connection._streams[stream_id] is stream
+
+    stream.handle_headers(
+        HeadersReceived(
+            headers=[
+                (b":status", b"200"),
+                (b"content-type", b"application/grpc"),
+            ],
+            stream_id=stream_id,
+            stream_ended=False,
+        )
+    )
+    stream.handle_headers(
+        HeadersReceived(
+            headers=[(b"grpc-status", b"0")],
+            stream_id=stream_id,
+            stream_ended=True,
+        )
+    )
+
+    assert stream_id not in connection._streams
+
+
+@pytest.mark.asyncio
+async def test_h3_connection_removes_stream_after_connection_failure() -> None:
+    transport = FakePacketTransport()
+    connection = _h3_connection(transport)
+    _prime_quic_path(connection)
+    stream = H3Stream(
+        channel=FakeChannel(),
+        route="/test.Echo/Echo",
+        reply_type=EchoResponse,
+        metadata=None,
+        deadline=None,
+    )
+    stream_id = await connection.open_grpc_stream(
+        stream=stream,
+        route="/test.Echo/Echo",
+        authority="service.example",
+        metadata=None,
+        deadline=None,
+        end_stream=True,
+    )
+
+    connection._mark_connection_failed(ConnectionError("network down"))
+
+    assert stream_id not in connection._streams
+    with pytest.raises(grpclib.exceptions.GRPCError) as error:
+        await stream.recv_message()
+    assert error.value.status is grpclib.const.Status.UNAVAILABLE
